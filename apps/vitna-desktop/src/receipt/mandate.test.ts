@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   checkMandateBundleAgainstReceipt,
+  decodeBase64Url,
   didKeyToPublicKeyBytes,
   encodeBase64Url,
   MANDATE_CONFIG_SCHEMA_V1,
@@ -205,9 +206,12 @@ describe('checkMandateBundleAgainstReceipt', () => {
     const { json, rootJti, path, chainHash, ledger } = await makeSignedMandateBundle();
     const parsed = JSON.parse(json) as { tokens: string[] };
     const tok = parsed.tokens[0]!;
-    // Flip a character in the signature segment.
-    const last = tok.slice(-1) === 'A' ? 'B' : 'A';
-    parsed.tokens[0] = tok.slice(0, -1) + last;
+    // Flip a real signature byte (not the 86th base64url char's 4 unused trailing padding bits).
+    const [hSeg, pSeg, sSeg] = tok.split('.');
+    const sigBytes = decodeBase64Url(sSeg!)!;
+    expect(sigBytes.length).toBe(64);
+    sigBytes[0] = sigBytes[0]! ^ 0x01;
+    parsed.tokens[0] = `${hSeg}.${pSeg}.${encodeBase64Url(sigBytes)}`;
     const receipt = makeReceipt({
       chain_hash: chainHash,
       root_jti: rootJti,
