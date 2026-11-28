@@ -33,6 +33,14 @@ struct Args {
     #[arg(long)]
     strict_freshness: bool,
 
+    /// Optional Atava / Optera optera.provenance.v1 (.optera.json) bundle(s) to audit offline
+    #[arg(long = "optera-receipt")]
+    optera_receipts: Vec<PathBuf>,
+
+    /// Fail closed if any supplied optera.provenance.v1 receipt is unsealed
+    #[arg(long)]
+    require_optera_seal: bool,
+
     /// Print machine-readable JSON output for CI pipelines
     #[arg(long)]
     json: bool,
@@ -48,6 +56,8 @@ fn main() -> ExitCode {
         checkpoint_path: args.checkpoint_path,
         envelope_paths: args.envelopes,
         strict_freshness: args.strict_freshness,
+        optera_receipt_paths: args.optera_receipts,
+        require_optera_seal: args.require_optera_seal,
     };
 
     match verify_provenance_bundle(&opts) {
@@ -83,6 +93,15 @@ fn main() -> ExitCode {
                         env.source_file,
                         if env.is_valid { "OK" } else { "FAILED" },
                         env.citation
+                    );
+                }
+                for op in &audit.optera_receipts {
+                    println!(
+                        "  Optera Receipt:    {} -> {} (subject={}, sha256={})",
+                        op.source_file,
+                        if op.is_valid { "OK" } else { "FAILED" },
+                        op.subject_id.as_deref().unwrap_or("unknown"),
+                        op.recomputed_payload_sha256.as_deref().unwrap_or("none")
                     );
                 }
                 println!(

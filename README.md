@@ -55,7 +55,7 @@ Terminal UI / CLI        CI / JSONL Streams        Future Desktop
 - **Execution Runner (`crates/vitna-runner`)**: Hardened Rust process boundary executing untrusted commands and repository file edits under OS-level sandboxing (Bubblewrap/Landlock, AppContainer, or isolated containers).
 - **Git Broker (`crates/git-broker`)**: Trusted broker managing private repository mirrors and materializing disposable, self-contained agent workspaces with isolated Git metadata.
 - **Evidence and Receipts (`crates/receipts`)**: Generates append-only cryptographic event hash chains and `vitna-run-receipt-v1` documents.
-- **Offline Verifier (`crates/vitna-receipt-verify`)**: Standalone, independent verifier checking receipt integrity, Merkle roots, and signatures without running the daemon.
+- **Offline Verifier (`crates/vitna-receipt-verify`)**: Standalone, independent verifier checking receipt integrity, Merkle roots, signatures, `vitna-anchor` checkpoints, Convexity `DataEnvelope`s, and Atava/Optera `optera.provenance.v1` (`.optera.json`) bundles without running the daemon.
 
 ## Project Status
 

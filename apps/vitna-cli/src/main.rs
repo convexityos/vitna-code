@@ -150,6 +150,9 @@ enum Commands {
         /// Optional Convexity API `DataEnvelope` JSON file(s) to audit alongside the receipt. Repeatable.
         #[arg(long = "envelope", value_name = "PATH")]
         envelopes: Vec<PathBuf>,
+        /// Optional Atava / Optera `optera.provenance.v1` (`.optera.json`) receipt bundle(s) to audit offline. Repeatable.
+        #[arg(long = "optera-receipt", value_name = "PATH")]
+        optera_receipts: Vec<PathBuf>,
         /// Optional SQLite event store (`.vitna/store.db` or `~/.vitna/daemon.db`) to replay and
         /// cryptographically verify the run's hash chain and Merkle root against `event_hash_chain_root`.
         #[arg(long)]
@@ -165,6 +168,9 @@ enum Commands {
         /// Fail verification if any audited `DataEnvelope` is degraded, stale, or missing freshness metadata.
         #[arg(long)]
         strict_freshness: bool,
+        /// Fail verification if any audited `optera.provenance.v1` receipt is unsealed.
+        #[arg(long)]
+        require_optera_seal: bool,
         /// Fail verification unless the Ed25519 device signature is cryptographically verified.
         #[arg(long)]
         require_signature: bool,
@@ -612,10 +618,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             key,
             checkpoint,
             envelopes,
+            optera_receipts,
             store,
             policy,
             mandate,
             strict_freshness,
+            require_optera_seal,
             require_signature,
             json,
         }) => {
@@ -624,10 +632,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 key.as_deref(),
                 checkpoint.as_deref(),
                 &envelopes,
+                &optera_receipts,
                 store.as_deref(),
                 policy.as_deref(),
                 mandate.as_deref(),
                 strict_freshness,
+                require_optera_seal,
                 require_signature,
                 json,
             )?;
@@ -1265,10 +1275,12 @@ fn run_verify(
     key: Option<&str>,
     checkpoint: Option<&Path>,
     envelopes: &[PathBuf],
+    optera_receipts: &[PathBuf],
     store: Option<&Path>,
     policy: Option<&Path>,
     mandate: Option<&Path>,
     strict_freshness: bool,
+    require_optera_seal: bool,
     require_signature: bool,
     as_json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1293,10 +1305,12 @@ fn run_verify(
 
     let use_bundle = checkpoint.is_some()
         || !envelopes.is_empty()
+        || !optera_receipts.is_empty()
         || store.is_some()
         || policy.is_some()
         || mandate.is_some()
         || strict_freshness
+        || require_optera_seal
         || require_signature
         || as_json;
 
@@ -1337,6 +1351,8 @@ fn run_verify(
                 checkpoint_path: checkpoint.map(Path::to_path_buf),
                 envelope_paths: envelopes.to_vec(),
                 strict_freshness,
+                optera_receipt_paths: optera_receipts.to_vec(),
+                require_optera_seal,
             },
         )?;
 
@@ -1445,6 +1461,18 @@ fn run_verify(
                         env.source_file,
                         if env.is_valid { "OK" } else { "FAIL" },
                         env.citation
+                    );
+                }
+            }
+            if !audit.optera_receipts.is_empty() {
+                println!("Optera Receipts:   {} audited", audit.optera_receipts.len());
+                for op in &audit.optera_receipts {
+                    println!(
+                        "  - {} [{}] subject={} sha256={}",
+                        op.source_file,
+                        if op.is_valid { "OK" } else { "FAIL" },
+                        op.subject_id.as_deref().unwrap_or("unknown"),
+                        op.recomputed_payload_sha256.as_deref().unwrap_or("none")
                     );
                 }
             }

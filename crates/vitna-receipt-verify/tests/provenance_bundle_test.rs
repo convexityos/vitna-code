@@ -100,7 +100,61 @@ fn verifies_bundle_and_fails_closed_on_tampered_checkpoint_or_stale_strict_envel
     )
     .unwrap();
 
-    // 1. Happy path: signed receipt + matching checkpoint + healthy envelope.
+    let golden_optera = dir.join("golden.optera.json");
+    fs::write(
+        &golden_optera,
+        r#"{
+  "receipt": {
+    "schema_version": "optera.provenance.v1",
+    "subject_kind": "lightfold_workbook",
+    "subject_id": "lightfold:MSFT:annual:golden",
+    "determinism_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "freshness": {
+      "data_as_of": "2026-06-30T00:00:00Z",
+      "source_count": 1,
+      "analyst_override_count": 0,
+      "oldest_source_at": "2026-06-30T00:00:00Z",
+      "newest_source_at": "2026-06-30T00:00:00Z"
+    },
+    "claims": [
+      {
+        "claim_id": "cell:Income!B2",
+        "label": "Caf\u00e9 revenue",
+        "value": 245122,
+        "margin": 0.123456789,
+        "near_one": 1.0000001,
+        "delta": -42.5,
+        "override": false,
+        "note": null,
+        "source_ids": ["sec_edgar:0000789019:2026-06-30"]
+      }
+    ],
+    "sources": [
+      {
+        "source_id": "sec_edgar:0000789019:2026-06-30",
+        "kind": "sec_edgar",
+        "label": "MSFT 10-K FY2026",
+        "uri": null,
+        "observed_at": "2026-06-30T00:00:00Z"
+      }
+    ],
+    "claim_count": 1,
+    "source_count": 1,
+    "discrepancy_count": 0
+  },
+  "signet_seal": {
+    "schema_version": 1,
+    "payload_sha256": "e787e96f6dcaf7e9a0a4f1708a83882bbbdabf43cb61632868acaaddf903928d",
+    "determinism_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sealed_at": "2026-11-27T17:00:00Z",
+    "seal": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "canonical_bytes": 805
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 1. Happy path: signed receipt + matching checkpoint + healthy envelope + golden optera bundle.
     let ok = verify_provenance_bundle(&ProvenanceAuditOptions {
         receipt_path: receipt_path.clone(),
         public_key_hex: Some(pub_hex.clone()),
@@ -108,6 +162,8 @@ fn verifies_bundle_and_fails_closed_on_tampered_checkpoint_or_stale_strict_envel
         checkpoint_path: Some(ckpt.clone()),
         envelope_paths: vec![healthy_env.clone()],
         strict_freshness: true,
+        optera_receipt_paths: vec![golden_optera.clone()],
+        require_optera_seal: true,
     })
     .expect("audit runs");
     assert!(ok.overall_valid, "expected valid bundle, errors: {:?}", ok.errors);
@@ -115,15 +171,19 @@ fn verifies_bundle_and_fails_closed_on_tampered_checkpoint_or_stale_strict_envel
     assert!(ok.checkpoint.as_ref().unwrap().matched);
     assert_eq!(ok.envelopes.len(), 1);
     assert!(ok.envelopes[0].is_valid);
+    assert_eq!(ok.optera_receipts.len(), 1);
+    assert!(ok.optera_receipts[0].hash_matches_seal);
+    assert_eq!(
+        ok.optera_receipts[0].recomputed_payload_sha256.as_deref(),
+        Some("e787e96f6dcaf7e9a0a4f1708a83882bbbdabf43cb61632868acaaddf903928d")
+    );
 
     // 2. --require-signature without public key fails closed.
     let no_key = verify_provenance_bundle(&ProvenanceAuditOptions {
         receipt_path: receipt_path.clone(),
         public_key_hex: None,
         require_signature: true,
-        checkpoint_path: None,
-        envelope_paths: vec![],
-        strict_freshness: false,
+        ..Default::default()
     })
     .expect("audit runs");
     assert!(!no_key.overall_valid);
@@ -133,9 +193,8 @@ fn verifies_bundle_and_fails_closed_on_tampered_checkpoint_or_stale_strict_envel
         receipt_path: receipt_path.clone(),
         public_key_hex: Some(pub_hex.clone()),
         require_signature: true,
-        checkpoint_path: None,
         envelope_paths: vec![stale_env.clone()],
-        strict_freshness: false,
+        ..Default::default()
     })
     .expect("audit runs");
     assert!(stale_warn.overall_valid);
@@ -145,9 +204,9 @@ fn verifies_bundle_and_fails_closed_on_tampered_checkpoint_or_stale_strict_envel
         receipt_path: receipt_path.clone(),
         public_key_hex: Some(pub_hex.clone()),
         require_signature: true,
-        checkpoint_path: None,
         envelope_paths: vec![stale_env.clone()],
         strict_freshness: true,
+        ..Default::default()
     })
     .expect("audit runs");
     assert!(!stale_fail.overall_valid);
@@ -156,17 +215,43 @@ fn verifies_bundle_and_fails_closed_on_tampered_checkpoint_or_stale_strict_envel
     let bin = env!("CARGO_BIN_EXE_vitna-receipt-verify");
     let out = Command::new(bin)
         .arg(&receipt_path)
-        .args(["--public-key", &pub_hex, "--require-signature", "--json"])
+        .args(["--public-key", &pub_hex, "--require-signature", "--require-optera-seal", "--json"])
         .arg("--checkpoint-path")
         .arg(&ckpt)
         .arg("--envelope")
         .arg(&healthy_env)
+        .arg("--optera-receipt")
+        .arg(&golden_optera)
         .output()
         .expect("run CLI");
     assert!(out.status.success(), "CLI failed: {}", String::from_utf8_lossy(&out.stderr));
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert_eq!(parsed["overall_valid"], true);
     assert_eq!(parsed["checkpoint"]["matched"], true);
+    assert_eq!(parsed["optera_receipts"][0]["hash_matches_seal"], true);
+
+    // Tamper the optera receipt -> CLI must exit non-zero with payload_sha256_mismatch.
+    let tampered_optera = dir.join("tampered.optera.json");
+    let raw_golden = fs::read_to_string(&golden_optera).unwrap();
+    fs::write(&tampered_optera, raw_golden.replace("245122", "999999")).unwrap();
+    let bad_optera_out = Command::new(bin)
+        .arg(&receipt_path)
+        .args(["--public-key", &pub_hex, "--require-signature", "--json"])
+        .arg("--optera-receipt")
+        .arg(&tampered_optera)
+        .output()
+        .expect("run CLI on tampered optera receipt");
+    assert!(
+        !bad_optera_out.status.success(),
+        "CLI must exit non-zero on tampered optera receipt"
+    );
+    let bad_optera_parsed: serde_json::Value =
+        serde_json::from_slice(&bad_optera_out.stdout).expect("valid JSON");
+    assert_eq!(bad_optera_parsed["overall_valid"], false);
+    assert_eq!(
+        bad_optera_parsed["optera_receipts"][0]["reason"],
+        "payload_sha256_mismatch"
+    );
 
     // Tamper checkpoint -> CLI must exit non-zero and report overall_valid=false.
     fs::write(&ckpt, b"tampered-gguf-payload").unwrap();

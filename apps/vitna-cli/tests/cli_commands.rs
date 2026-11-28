@@ -1203,6 +1203,7 @@ fn cli_run_vitna_anchor_stamps_checkpoint_policy_digest_and_verifies_provenance_
             checkpoint_path: Some(ckpt.clone()),
             envelope_paths: Vec::new(),
             strict_freshness: false,
+            ..Default::default()
         },
     )
     .expect("provenance bundle audit");
