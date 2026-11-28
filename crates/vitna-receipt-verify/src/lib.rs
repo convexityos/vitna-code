@@ -1,7 +1,13 @@
 //! Offline receipt verification engine for Vitna Code.
 
+pub mod optera;
 pub mod provenance;
 
+pub use optera::{
+    audit_optera_provenance_json, canonical_atava_json, hash_optera_provenance_receipt,
+    validate_optera_provenance_receipt, OpteraProvenanceAudit, ATAVA_DIGEST_DP,
+    ATAVA_DIGEST_SCHEMA_V1, ATAVA_SEAL_SCHEMA, OPTERA_PROVENANCE_SCHEMA_VERSION,
+};
 pub use provenance::{
     audit_checkpoint, audit_envelope_json, compute_checkpoint_digest, verify_provenance_bundle,
     CheckpointAudit, EnvelopeAudit, ProvenanceAuditOptions, ProvenanceAuditReport,

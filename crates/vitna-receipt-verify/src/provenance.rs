@@ -1,6 +1,7 @@
 //! Cross-product offline provenance auditing for Vitna Code receipts,
 //! Vitna Anchor checkpoints, and Convexity API DataEnvelopes.
 
+use crate::optera::{audit_optera_provenance_json, OpteraProvenanceAudit};
 use crate::{ReceiptVerifier, VerificationReport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,9 +44,11 @@ pub struct ProvenanceAuditOptions {
     pub checkpoint_path: Option<PathBuf>,
     pub envelope_paths: Vec<PathBuf>,
     pub strict_freshness: bool,
+    pub optera_receipt_paths: Vec<PathBuf>,
+    pub require_optera_seal: bool,
 }
 
-/// Machine-readable report combining receipt, checkpoint, and DataEnvelope verdicts.
+/// Machine-readable report combining receipt, checkpoint, DataEnvelope, and Optera provenance verdicts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvenanceAuditReport {
     pub overall_valid: bool,
@@ -55,6 +58,8 @@ pub struct ProvenanceAuditReport {
     pub checkpoint: Option<CheckpointAudit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub envelopes: Vec<EnvelopeAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optera_receipts: Vec<OpteraProvenanceAudit>,
     pub errors: Vec<String>,
 }
 
@@ -337,12 +342,46 @@ pub fn verify_provenance_bundle(
         envelopes.push(audit);
     }
 
+    let mut optera_receipts = Vec::with_capacity(opts.optera_receipt_paths.len());
+    for optera_path in &opts.optera_receipt_paths {
+        let label = optera_path.to_string_lossy().into_owned();
+        let audit = match fs::read_to_string(optera_path) {
+            Ok(content) => audit_optera_provenance_json(&label, &content, opts.require_optera_seal),
+            Err(e) => OpteraProvenanceAudit {
+                source_file: label,
+                is_valid: false,
+                valid_schema: false,
+                sealed: false,
+                hash_matches_seal: false,
+                recomputed_payload_sha256: None,
+                claimed_payload_sha256: None,
+                determinism_digest: None,
+                sealed_at: None,
+                canonical_bytes: None,
+                subject_kind: None,
+                subject_id: None,
+                claim_count: 0,
+                source_count: 0,
+                reason: Some("io_error".to_string()),
+                warnings: Vec::new(),
+                errors: vec![format!("cannot read optera provenance file: {}", e)],
+            },
+        };
+        if !audit.is_valid {
+            for e in &audit.errors {
+                errors.push(format!("{}: {}", audit.source_file, e));
+            }
+        }
+        optera_receipts.push(audit);
+    }
+
     Ok(ProvenanceAuditReport {
         overall_valid: errors.is_empty(),
         canonical_sha256,
         receipt: receipt_report,
         checkpoint,
         envelopes,
+        optera_receipts,
         errors,
     })
 }
