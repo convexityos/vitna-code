@@ -4,7 +4,7 @@
 
 mod commands;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::fs;
 use std::path::{Path, PathBuf};
 use vitna_daemon::DaemonServer;
@@ -18,88 +18,247 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(Args, Debug)]
+struct RunArgs {
+    task: String,
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long, default_value = "build")]
+    mode: String,
+    #[arg(long)]
+    auto_approve: bool,
+    #[arg(long)]
+    verify_cmd: Option<String>,
+    /// Run commands with no OS sandbox when none is available.
+    ///
+    /// Separate from --auto-approve on purpose: that one approves the work,
+    /// this one approves removing the boundary around it. Without it, a
+    /// command is refused rather than run unprotected.
+    #[arg(long)]
+    allow_unsandboxed: bool,
+    /// A local vitna-runtime URL (loopback only, e.g. http://127.0.0.1:8787)
+    /// for running a live model-driven agent turn. Requires --lane.
+    #[arg(long)]
+    runtime_url: Option<String>,
+    /// The vitna-runtime lane alias (e.g. vitna/code). Requires --runtime-url.
+    #[arg(long)]
+    lane: Option<String>,
+    /// Direct model provider (`anthropic`, `openai`, or local `vitna-anchor`).
+    /// Requires --model and cannot be combined with --runtime-url/--lane.
+    #[arg(long)]
+    provider: Option<String>,
+    /// Model SKU for a direct provider route (for example `claude-sonnet-4-5`, `gpt-5`, or `qwen3-coder`).
+    #[arg(long)]
+    model: Option<String>,
+    /// Optional explicit http:// or https:// endpoint override for --provider/--model.
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Optional local checkpoint file or directory hashed for `vitna-anchor` receipt attestation.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
+    /// Attach a Streamable HTTP MCP server for this run (`NAME=URL`). Repeatable.
+    #[arg(long = "mcp-http", value_name = "NAME=URL")]
+    mcp_http: Vec<String>,
+    /// Attach a stdio MCP server for this run (`NAME=COMMAND [ARGS...]`). Repeatable.
+    #[arg(long = "mcp-stdio", value_name = "NAME=CMD")]
+    mcp_stdio: Vec<String>,
+    /// Allowlist a destination host or wildcard subdomain for brokered `net:http_fetch`
+    /// (for example `api.github.com`, `*.docs.rs`, or `127.0.0.1`). Repeatable.
+    #[arg(long = "allow-egress", value_name = "HOST")]
+    allow_egress: Vec<String>,
+    /// Sandbox guarantee for command execution (`read_only`, `guarded`, or `strong`).
+    #[arg(long = "sandbox-guarantee")]
+    sandbox_guarantee: Option<String>,
+    /// Explicit OCI container image required when `--sandbox-guarantee strong` is set.
+    #[arg(long = "sandbox-image")]
+    sandbox_image: Option<String>,
+    /// Path to a `vitna-mandate-config-v1` JSON file enforcing an `am/1` Agent Mandate chain.
+    #[arg(long)]
+    mandate: Option<PathBuf>,
+    /// Path to a signed `vitna-model-policy-v1` JSON file enforcing allowed providers, lanes, and sandbox guarantee.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Optional SQLite store path (defaults to <workspace>/.vitna/store.db).
+    #[arg(long)]
+    store: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct VerifyArgs {
+    receipt_file: String,
+    /// The public key (hex) the receipt must be signed with. Without it,
+    /// the signature is checked against this account's device key and a
+    /// receipt signed elsewhere is reported as such, not failed.
+    #[arg(long)]
+    key: Option<String>,
+    /// Optional local `vitna-anchor` checkpoint file or model directory to cross-check
+    /// against `receipt.model_selection.policy_digest`.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
+    /// Optional Convexity API `DataEnvelope` JSON file(s) to audit alongside the receipt. Repeatable.
+    #[arg(long = "envelope", value_name = "PATH")]
+    envelopes: Vec<PathBuf>,
+    /// Optional Atava / Optera `optera.provenance.v1` (`.optera.json`) receipt bundle(s) to audit offline. Repeatable.
+    #[arg(long = "optera-receipt", value_name = "PATH")]
+    optera_receipts: Vec<PathBuf>,
+    /// Optional SQLite event store (`.vitna/store.db` or `~/.vitna/daemon.db`) to replay and
+    /// cryptographically verify the run's hash chain and Merkle root against `event_hash_chain_root`.
+    #[arg(long)]
+    store: Option<PathBuf>,
+    /// Optional signed `vitna-model-policy-v1` JSON file to verify against the receipt's
+    /// `model_selection.policy_digest`, provider/model, and isolation label.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Optional `vitna-mandate-config-v1` JSON file to verify against `receipt.mandate_provenance`
+    /// (Ed25519 `am/1` chain hash, root JTI, delegation path, ledger, currency, and max_total cap).
+    #[arg(long)]
+    mandate: Option<PathBuf>,
+    /// Fail verification if any audited `DataEnvelope` is degraded, stale, or missing freshness metadata.
+    #[arg(long)]
+    strict_freshness: bool,
+    /// Fail verification if any audited `optera.provenance.v1` receipt is unsealed.
+    #[arg(long)]
+    require_optera_seal: bool,
+    /// Fail verification unless the Ed25519 device signature is cryptographically verified.
+    #[arg(long)]
+    require_signature: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ServeArgs {
+    /// Where to listen. Defaults to the endpoint every client probes.
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// The event store. Defaults to `.vitna/daemon.db` under the home
+    /// directory. `--db`, the flag's name before it matched vitna-coded's,
+    /// still works.
+    #[arg(long, alias = "db")]
+    store: Option<PathBuf>,
+    /// A vitna-runtime on this machine, such as http://127.0.0.1:8787.
+    /// Turns are refused until it and --lane (or --provider/--model) are given.
+    #[arg(long)]
+    runtime_url: Option<String>,
+    /// The lane every turn asks the runtime for, such as vitna/code.
+    #[arg(long)]
+    lane: Option<String>,
+    /// Direct model provider (`anthropic`, `openai`, or local `vitna-anchor`).
+    /// Requires --model and cannot be combined with --runtime-url/--lane.
+    #[arg(long)]
+    provider: Option<String>,
+    /// Model SKU for a direct provider route (for example `claude-sonnet-4-5`, `gpt-5`, or `qwen3-coder`).
+    #[arg(long)]
+    model: Option<String>,
+    /// Optional explicit http:// or https:// endpoint override for --provider/--model.
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Optional local checkpoint file or directory hashed for `vitna-anchor` receipt attestation.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
+    /// Attach a Streamable HTTP MCP server at startup (`NAME=URL`). Repeatable.
+    #[arg(long = "mcp-http", value_name = "NAME=URL")]
+    mcp_http: Vec<String>,
+    /// Attach a stdio MCP server at startup (`NAME=COMMAND [ARGS...]`). Repeatable.
+    #[arg(long = "mcp-stdio", value_name = "NAME=CMD")]
+    mcp_stdio: Vec<String>,
+    /// Allowlist a destination host or wildcard subdomain for brokered `net:http_fetch`
+    /// (for example `api.github.com`, `*.docs.rs`, or `127.0.0.1`). Repeatable.
+    #[arg(long = "allow-egress", value_name = "HOST")]
+    allow_egress: Vec<String>,
+    /// Sandbox guarantee for command execution (`read_only`, `guarded`, or `strong`).
+    #[arg(long = "sandbox-guarantee")]
+    sandbox_guarantee: Option<String>,
+    /// Explicit OCI container image required when `--sandbox-guarantee strong` is set.
+    #[arg(long = "sandbox-image")]
+    sandbox_image: Option<String>,
+    /// Path to a `vitna-mandate-config-v1` JSON file enforcing an `am/1` Agent Mandate chain.
+    #[arg(long)]
+    mandate: Option<PathBuf>,
+    /// Path to a signed `vitna-model-policy-v1` JSON file enforcing allowed providers, lanes, and sandbox guarantee.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct AppArgs {
+    /// The folder to open. Defaults to the current folder.
+    folder: Option<PathBuf>,
+    /// The port on this machine's loopback. Another port is another origin, which
+    /// starts without the page's saved key and conversations, so a port in
+    /// use is an error rather than a reason to take the next one.
+    #[arg(long, default_value_t = vitna_app_server::DEFAULT_PORT)]
+    port: u16,
+    /// The built interface: `npm run chat:build -- --mode runner` in
+    /// convexityos/vitna. Defaults to a `ui` folder beside this program.
+    #[arg(long)]
+    ui: Option<PathBuf>,
+    /// Run commands with no OS sandbox where this machine has none.
+    /// Without it such a command is refused rather than run unprotected.
+    #[arg(long)]
+    allow_unsandboxed: bool,
+    /// Print each window's address instead of opening it.
+    #[arg(long)]
+    no_open: bool,
+    /// A folder of routine definitions (`platform/connections` in
+    /// convexityos/vitna), which the page's Routines place lists with
+    /// their receipts. Read only: nothing is run, written or unlocked.
+    #[arg(long)]
+    routines: Option<PathBuf>,
+    /// The Vitna runtime's ledger (`VITNA_LEDGER` in convexityos/vitna),
+    /// whose rows the Routines map prices per agent. Read only.
+    #[arg(long)]
+    ledger: Option<PathBuf>,
+    /// Whom the map asks for each model's public price history, by its
+    /// slug alone: an https origin, or `none` to price nothing. Only with
+    /// --ledger.
+    #[arg(long, requires = "ledger")]
+    record: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct ResumeArgs {
+    session_id: Option<String>,
+    /// Optional SQLite store path (defaults to .vitna/store.db or ~/.vitna/daemon.db).
+    #[arg(long)]
+    store: Option<PathBuf>,
+    /// Submit a follow-up prompt to a running daemon for this session.
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Override the daemon IPC endpoint when sending --prompt.
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct DoctorArgs {
+    /// Workspace folder to probe for sandbox and workspace skills health.
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    /// Optional OCI image reference used to probe strong OCI sandbox readiness.
+    #[arg(long = "sandbox-image")]
+    sandbox_image: Option<String>,
+    /// Optional `vitna-mandate-config-v1` JSON file to verify during audit.
+    #[arg(long)]
+    mandate: Option<PathBuf>,
+    /// Optional signed `vitna-model-policy-v1` JSON file to verify during audit.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Execute a task in non-interactive or batch mode
-    Run {
-        task: String,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long, default_value = "build")]
-        mode: String,
-        #[arg(long)]
-        auto_approve: bool,
-        #[arg(long)]
-        verify_cmd: Option<String>,
-        /// Run commands with no OS sandbox when none is available.
-        ///
-        /// Separate from --auto-approve on purpose: that one approves the work,
-        /// this one approves removing the boundary around it. Without it, a
-        /// command is refused rather than run unprotected.
-        #[arg(long)]
-        allow_unsandboxed: bool,
-        /// A local vitna-runtime URL (loopback only, e.g. http://127.0.0.1:8787)
-        /// for running a live model-driven agent turn. Requires --lane.
-        #[arg(long)]
-        runtime_url: Option<String>,
-        /// The vitna-runtime lane alias (e.g. vitna/code). Requires --runtime-url.
-        #[arg(long)]
-        lane: Option<String>,
-        /// Direct model provider (`anthropic`, `openai`, or local `vitna-anchor`).
-        /// Requires --model and cannot be combined with --runtime-url/--lane.
-        #[arg(long)]
-        provider: Option<String>,
-        /// Model SKU for a direct provider route (for example `claude-sonnet-4-5`, `gpt-5`, or `qwen3-coder`).
-        #[arg(long)]
-        model: Option<String>,
-        /// Optional explicit http:// or https:// endpoint override for --provider/--model.
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Optional local checkpoint file or directory hashed for `vitna-anchor` receipt attestation.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        /// Attach a Streamable HTTP MCP server for this run (`NAME=URL`). Repeatable.
-        #[arg(long = "mcp-http", value_name = "NAME=URL")]
-        mcp_http: Vec<String>,
-        /// Attach a stdio MCP server for this run (`NAME=COMMAND [ARGS...]`). Repeatable.
-        #[arg(long = "mcp-stdio", value_name = "NAME=CMD")]
-        mcp_stdio: Vec<String>,
-        /// Allowlist a destination host or wildcard subdomain for brokered `net:http_fetch`
-        /// (for example `api.github.com`, `*.docs.rs`, or `127.0.0.1`). Repeatable.
-        #[arg(long = "allow-egress", value_name = "HOST")]
-        allow_egress: Vec<String>,
-        /// Sandbox guarantee for command execution (`read_only`, `guarded`, or `strong`).
-        #[arg(long = "sandbox-guarantee")]
-        sandbox_guarantee: Option<String>,
-        /// Explicit OCI container image required when `--sandbox-guarantee strong` is set.
-        #[arg(long = "sandbox-image")]
-        sandbox_image: Option<String>,
-        /// Path to a `vitna-mandate-config-v1` JSON file enforcing an `am/1` Agent Mandate chain.
-        #[arg(long)]
-        mandate: Option<PathBuf>,
-        /// Path to a signed `vitna-model-policy-v1` JSON file enforcing allowed providers, lanes, and sandbox guarantee.
-        #[arg(long)]
-        policy: Option<PathBuf>,
-        /// Optional SQLite store path (defaults to <workspace>/.vitna/store.db).
-        #[arg(long)]
-        store: Option<PathBuf>,
-    },
+    Run(Box<RunArgs>),
     /// Resume an existing session from the persisted store or submit a follow-up turn
-    Resume {
-        session_id: Option<String>,
-        /// Optional SQLite store path (defaults to .vitna/store.db or ~/.vitna/daemon.db).
-        #[arg(long)]
-        store: Option<PathBuf>,
-        /// Submit a follow-up prompt to a running daemon for this session.
-        #[arg(long)]
-        prompt: Option<String>,
-        /// Override the daemon IPC endpoint when sending --prompt.
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Resume(Box<ResumeArgs>),
     /// Review working-tree changes against signed receipt evidence
     Review {
         path_or_ref: Option<String>,
@@ -136,119 +295,11 @@ enum Commands {
         sub: ReceiptCommands,
     },
     /// Verify an exported receipt file (and optional checkpoint / DataEnvelope provenance bundle)
-    Verify {
-        receipt_file: String,
-        /// The public key (hex) the receipt must be signed with. Without it,
-        /// the signature is checked against this account's device key and a
-        /// receipt signed elsewhere is reported as such, not failed.
-        #[arg(long)]
-        key: Option<String>,
-        /// Optional local `vitna-anchor` checkpoint file or model directory to cross-check
-        /// against `receipt.model_selection.policy_digest`.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        /// Optional Convexity API `DataEnvelope` JSON file(s) to audit alongside the receipt. Repeatable.
-        #[arg(long = "envelope", value_name = "PATH")]
-        envelopes: Vec<PathBuf>,
-        /// Optional Atava / Optera `optera.provenance.v1` (`.optera.json`) receipt bundle(s) to audit offline. Repeatable.
-        #[arg(long = "optera-receipt", value_name = "PATH")]
-        optera_receipts: Vec<PathBuf>,
-        /// Optional SQLite event store (`.vitna/store.db` or `~/.vitna/daemon.db`) to replay and
-        /// cryptographically verify the run's hash chain and Merkle root against `event_hash_chain_root`.
-        #[arg(long)]
-        store: Option<PathBuf>,
-        /// Optional signed `vitna-model-policy-v1` JSON file to verify against the receipt's
-        /// `model_selection.policy_digest`, provider/model, and isolation label.
-        #[arg(long)]
-        policy: Option<PathBuf>,
-        /// Optional `vitna-mandate-config-v1` JSON file to verify against `receipt.mandate_provenance`
-        /// (Ed25519 `am/1` chain hash, root JTI, delegation path, ledger, currency, and max_total cap).
-        #[arg(long)]
-        mandate: Option<PathBuf>,
-        /// Fail verification if any audited `DataEnvelope` is degraded, stale, or missing freshness metadata.
-        #[arg(long)]
-        strict_freshness: bool,
-        /// Fail verification if any audited `optera.provenance.v1` receipt is unsealed.
-        #[arg(long)]
-        require_optera_seal: bool,
-        /// Fail verification unless the Ed25519 device signature is cryptographically verified.
-        #[arg(long)]
-        require_signature: bool,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Verify(Box<VerifyArgs>),
     /// Check local environment, guarded & strong sandboxes, keychain, skills, mandate, policy, and daemon health
-    Doctor {
-        /// Workspace folder to probe for sandbox and workspace skills health.
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        /// Optional OCI image reference used to probe strong OCI sandbox readiness.
-        #[arg(long = "sandbox-image")]
-        sandbox_image: Option<String>,
-        /// Optional `vitna-mandate-config-v1` JSON file to verify during audit.
-        #[arg(long)]
-        mandate: Option<PathBuf>,
-        /// Optional signed `vitna-model-policy-v1` JSON file to verify during audit.
-        #[arg(long)]
-        policy: Option<PathBuf>,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor(Box<DoctorArgs>),
     /// Start the local daemon: the same daemon, endpoint and journal as vitna-coded
-    Serve {
-        /// Where to listen. Defaults to the endpoint every client probes.
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// The event store. Defaults to `.vitna/daemon.db` under the home
-        /// directory. `--db`, the flag's name before it matched vitna-coded's,
-        /// still works.
-        #[arg(long, alias = "db")]
-        store: Option<PathBuf>,
-        /// A vitna-runtime on this machine, such as http://127.0.0.1:8787.
-        /// Turns are refused until it and --lane (or --provider/--model) are given.
-        #[arg(long)]
-        runtime_url: Option<String>,
-        /// The lane every turn asks the runtime for, such as vitna/code.
-        #[arg(long)]
-        lane: Option<String>,
-        /// Direct model provider (`anthropic`, `openai`, or local `vitna-anchor`).
-        /// Requires --model and cannot be combined with --runtime-url/--lane.
-        #[arg(long)]
-        provider: Option<String>,
-        /// Model SKU for a direct provider route (for example `claude-sonnet-4-5`, `gpt-5`, or `qwen3-coder`).
-        #[arg(long)]
-        model: Option<String>,
-        /// Optional explicit http:// or https:// endpoint override for --provider/--model.
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Optional local checkpoint file or directory hashed for `vitna-anchor` receipt attestation.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        /// Attach a Streamable HTTP MCP server at startup (`NAME=URL`). Repeatable.
-        #[arg(long = "mcp-http", value_name = "NAME=URL")]
-        mcp_http: Vec<String>,
-        /// Attach a stdio MCP server at startup (`NAME=COMMAND [ARGS...]`). Repeatable.
-        #[arg(long = "mcp-stdio", value_name = "NAME=CMD")]
-        mcp_stdio: Vec<String>,
-        /// Allowlist a destination host or wildcard subdomain for brokered `net:http_fetch`
-        /// (for example `api.github.com`, `*.docs.rs`, or `127.0.0.1`). Repeatable.
-        #[arg(long = "allow-egress", value_name = "HOST")]
-        allow_egress: Vec<String>,
-        /// Sandbox guarantee for command execution (`read_only`, `guarded`, or `strong`).
-        #[arg(long = "sandbox-guarantee")]
-        sandbox_guarantee: Option<String>,
-        /// Explicit OCI container image required when `--sandbox-guarantee strong` is set.
-        #[arg(long = "sandbox-image")]
-        sandbox_image: Option<String>,
-        /// Path to a `vitna-mandate-config-v1` JSON file enforcing an `am/1` Agent Mandate chain.
-        #[arg(long)]
-        mandate: Option<PathBuf>,
-        /// Path to a signed `vitna-model-policy-v1` JSON file enforcing allowed providers, lanes, and sandbox guarantee.
-        #[arg(long)]
-        policy: Option<PathBuf>,
-    },
+    Serve(Box<ServeArgs>),
     /// Manage customer-held provider credentials in the OS keychain (never scans env vars)
     Auth {
         #[command(subcommand)]
@@ -265,40 +316,7 @@ enum Commands {
     /// OS sandbox, and has each run's receipt signed with this account's
     /// device key. It still calls the model itself, on your own OpenRouter
     /// key; nothing here holds a provider key or calls a model.
-    App {
-        /// The folder to open. Defaults to the current folder.
-        folder: Option<PathBuf>,
-        /// The port on this machine's loopback. Another port is another origin, which
-        /// starts without the page's saved key and conversations, so a port in
-        /// use is an error rather than a reason to take the next one.
-        #[arg(long, default_value_t = vitna_app_server::DEFAULT_PORT)]
-        port: u16,
-        /// The built interface: `npm run chat:build -- --mode runner` in
-        /// convexityos/vitna. Defaults to a `ui` folder beside this program.
-        #[arg(long)]
-        ui: Option<PathBuf>,
-        /// Run commands with no OS sandbox where this machine has none.
-        /// Without it such a command is refused rather than run unprotected.
-        #[arg(long)]
-        allow_unsandboxed: bool,
-        /// Print each window's address instead of opening it.
-        #[arg(long)]
-        no_open: bool,
-        /// A folder of routine definitions (`platform/connections` in
-        /// convexityos/vitna), which the page's Routines place lists with
-        /// their receipts. Read only: nothing is run, written or unlocked.
-        #[arg(long)]
-        routines: Option<PathBuf>,
-        /// The Vitna runtime's ledger (`VITNA_LEDGER` in convexityos/vitna),
-        /// whose rows the Routines map prices per agent. Read only.
-        #[arg(long)]
-        ledger: Option<PathBuf>,
-        /// Whom the map asks for each model's public price history, by its
-        /// slug alone: an https origin, or `none` to price nothing. Only with
-        /// --ledger.
-        #[arg(long, requires = "ledger")]
-        record: Option<String>,
-    },
+    App(Box<AppArgs>),
     /// Build, sign, and verify Ed25519 release manifests (vitna-release-manifest-v1)
     Release {
         #[command(subcommand)]
@@ -593,13 +611,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Doctor {
-            workspace,
-            sandbox_image,
-            mandate,
-            policy,
-            json,
-        }) => {
+        Some(Commands::Doctor(args)) => {
+            let DoctorArgs {
+                workspace,
+                sandbox_image,
+                mandate,
+                policy,
+                json,
+            } = *args;
             if let Err(e) = commands::run_doctor_audit(
                 &workspace,
                 sandbox_image.as_deref(),
@@ -613,20 +632,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Verify {
-            receipt_file,
-            key,
-            checkpoint,
-            envelopes,
-            optera_receipts,
-            store,
-            policy,
-            mandate,
-            strict_freshness,
-            require_optera_seal,
-            require_signature,
-            json,
-        }) => {
+        Some(Commands::Verify(args)) => {
+            let VerifyArgs {
+                receipt_file,
+                key,
+                checkpoint,
+                envelopes,
+                optera_receipts,
+                store,
+                policy,
+                mandate,
+                strict_freshness,
+                require_optera_seal,
+                require_signature,
+                json,
+            } = *args;
             run_verify(
                 &receipt_file,
                 key.as_deref(),
@@ -642,28 +662,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 json,
             )?;
         }
-        Some(Commands::Run {
-            task,
-            workspace,
-            mode,
-            auto_approve,
-            verify_cmd,
-            allow_unsandboxed,
-            runtime_url,
-            lane,
-            provider,
-            model,
-            base_url,
-            checkpoint,
-            mcp_http,
-            mcp_stdio,
-            allow_egress,
-            sandbox_guarantee,
-            sandbox_image,
-            mandate,
-            policy,
-            store,
-        }) => {
+        Some(Commands::Run(args)) => {
+            let RunArgs {
+                task,
+                workspace,
+                mode,
+                auto_approve,
+                verify_cmd,
+                allow_unsandboxed,
+                runtime_url,
+                lane,
+                provider,
+                model,
+                base_url,
+                checkpoint,
+                mcp_http,
+                mcp_stdio,
+                allow_egress,
+                sandbox_guarantee,
+                sandbox_image,
+                mandate,
+                policy,
+                store,
+            } = *args;
             let has_live_flags = runtime_url.is_some()
                 || lane.is_some()
                 || provider.is_some()
@@ -729,13 +750,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Resume {
-            session_id,
-            store,
-            prompt,
-            endpoint,
-            json,
-        }) => {
+        Some(Commands::Resume(args)) => {
+            let ResumeArgs {
+                session_id,
+                store,
+                prompt,
+                endpoint,
+                json,
+            } = *args;
             if let Err(e) = commands::run_resume(
                 session_id.as_deref(),
                 store.as_deref(),
@@ -772,23 +794,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Serve {
-            endpoint,
-            store,
-            runtime_url,
-            lane,
-            provider,
-            model,
-            base_url,
-            checkpoint,
-            mcp_http,
-            mcp_stdio,
-            allow_egress,
-            sandbox_guarantee,
-            sandbox_image,
-            mandate,
-            policy,
-        }) => {
+        Some(Commands::Serve(args)) => {
+            let ServeArgs {
+                endpoint,
+                store,
+                runtime_url,
+                lane,
+                provider,
+                model,
+                base_url,
+                checkpoint,
+                mcp_http,
+                mcp_stdio,
+                allow_egress,
+                sandbox_guarantee,
+                sandbox_image,
+                mandate,
+                policy,
+            } = *args;
             if let Err(e) = serve(
                 endpoint,
                 store,
@@ -874,16 +897,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
-        Some(Commands::App {
-            folder,
-            port,
-            ui,
-            allow_unsandboxed,
-            no_open,
-            routines,
-            ledger,
-            record,
-        }) => {
+        Some(Commands::App(args)) => {
+            let AppArgs {
+                folder,
+                port,
+                ui,
+                allow_unsandboxed,
+                no_open,
+                routines,
+                ledger,
+                record,
+            } = *args;
             // The ledger, and whom its prices are asked of: vitna.ai unless
             // the operator names another record, or none.
             let priced = ledger.map(|path| {

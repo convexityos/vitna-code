@@ -1168,13 +1168,13 @@ fn cli_run_vitna_anchor_stamps_checkpoint_policy_digest_and_verifies_provenance_
         &home,
         &ws,
     );
-    let _ = handle.join();
     assert!(
         run_out.status.success(),
         "vitna run --provider vitna-anchor failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&run_out.stdout),
         String::from_utf8_lossy(&run_out.stderr)
     );
+    let _ = handle.join();
 
     // Find the signed receipt written under .vitna/receipts/*.json
     let receipts_dir = ws.join(".vitna").join("receipts");
