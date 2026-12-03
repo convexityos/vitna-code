@@ -5,7 +5,7 @@
 //   node scripts/generate-sbom.mjs [--out path/to/sbom.spdx.json] [--check-licenses]
 //
 // Unlike hand-authored SBOMs that list only a sample of dependencies, this
-// script reads every resolved package from `cargo metadata --format-version 1`.
+// script reads every resolved package from `cargo metadata --format-version 1 --locked`.
 
 import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -44,7 +44,7 @@ function isCopyleft(license) {
 }
 
 const { out, checkLicenses } = parseArgs(process.argv.slice(2));
-const raw = execFileSync('cargo', ['metadata', '--format-version', '1'], {
+const raw = execFileSync('cargo', ['metadata', '--format-version', '1', '--locked'], {
   encoding: 'utf8',
   maxBuffer: 64 * 1024 * 1024,
 });

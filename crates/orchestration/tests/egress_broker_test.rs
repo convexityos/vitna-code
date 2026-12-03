@@ -408,3 +408,351 @@ async fn browser_verify_remote_requires_network_approval_while_local_file_stays_
 
     let _ = fs::remove_dir_all(&root);
 }
+
+const ORCH_SAMPLE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15,
+    0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T',
+    0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+    0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+async fn spawn_orch_mock_cdp(
+    dom_html: &'static str,
+    visible_text: &'static str,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback mock CDP");
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut ws_key = None;
+                loop {
+                    let mut line = String::new();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        return;
+                    };
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                            ws_key = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                let Some(key) = ws_key else {
+                    return;
+                };
+                let accept = vitna_tools::cdp::compute_ws_accept_key(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = reader.get_mut().flush().await;
+
+                loop {
+                    let mut head = [0u8; 2];
+                    if reader.read_exact(&mut head).await.is_err() {
+                        break;
+                    }
+                    let opcode = head[0] & 0x0f;
+                    let masked = (head[1] & 0x80) != 0;
+                    let len7 = head[1] & 0x7f;
+                    let payload_len: usize = if len7 < 126 {
+                        len7 as usize
+                    } else if len7 == 126 {
+                        let mut ext = [0u8; 2];
+                        if reader.read_exact(&mut ext).await.is_err() {
+                            break;
+                        }
+                        u16::from_be_bytes(ext) as usize
+                    } else {
+                        let mut ext = [0u8; 8];
+                        if reader.read_exact(&mut ext).await.is_err() {
+                            break;
+                        }
+                        u64::from_be_bytes(ext) as usize
+                    };
+                    let mask = if masked {
+                        let mut mk = [0u8; 4];
+                        if reader.read_exact(&mut mk).await.is_err() {
+                            break;
+                        }
+                        Some(mk)
+                    } else {
+                        None
+                    };
+                    let mut payload = vec![0u8; payload_len];
+                    if payload_len > 0 && reader.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if let Some(mk) = mask {
+                        for (i, b) in payload.iter_mut().enumerate() {
+                            *b ^= mk[i % 4];
+                        }
+                    }
+                    if opcode == 0x8 {
+                        break;
+                    }
+                    if opcode != 0x1 {
+                        continue;
+                    }
+                    let Ok(req) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+                        break;
+                    };
+                    let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let reply = match method {
+                        "Page.enable" => json!({ "id": id, "result": {} }),
+                        "Page.navigate" => {
+                            json!({ "id": id, "result": { "frameId": "f1", "loaderId": "l1" } })
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = req
+                                .get("params")
+                                .and_then(|p| p.get("expression"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let val = if expr.contains("outerHTML") {
+                                dom_html
+                            } else {
+                                visible_text
+                            };
+                            json!({
+                                "id": id,
+                                "result": { "result": { "type": "string", "value": val } }
+                            })
+                        }
+                        "Page.captureScreenshot" => json!({
+                            "id": id,
+                            "result": { "data": vitna_tools::cdp::base64_encode(ORCH_SAMPLE_PNG) }
+                        }),
+                        _ => json!({ "id": id, "error": { "code": -32601, "message": "unknown" } }),
+                    };
+                    let bytes = reply.to_string().into_bytes();
+                    let mut frame = Vec::with_capacity(bytes.len() + 10);
+                    frame.push(0x81);
+                    if bytes.len() < 126 {
+                        frame.push(bytes.len() as u8);
+                    } else {
+                        frame.push(126);
+                        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                    }
+                    frame.extend_from_slice(&bytes);
+                    if reader.get_mut().write_all(&frame).await.is_err() {
+                        break;
+                    }
+                    let _ = reader.get_mut().flush().await;
+                }
+            });
+        }
+    });
+
+    (
+        format!("ws://127.0.0.1:{port}/devtools/page/orch-1"),
+        hits,
+        handle,
+    )
+}
+
+#[tokio::test]
+async fn browser_verify_cdp_requires_network_approval_records_audit_events_and_signs_receipt() {
+    let dom = "<html><body><h1>CDP Hydrated OK</h1></body></html>";
+    let text = "CDP Hydrated OK";
+    let (cdp_ws_url, hits, server) = spawn_orch_mock_cdp(dom, text).await;
+
+    let approver = RecordingApprover::new(ApprovalDecision::Approved);
+    let (engine, store, root, public_key) = build_engine(
+        "browser_verify_cdp_ok",
+        approver.clone(),
+        vec!["127.0.0.1".to_string()],
+    );
+    let mut engine = engine.with_browser_cdp_url(Some(cdp_ws_url));
+
+    let target_url = "http://127.0.0.1:4173/app?api_key=must-not-leak";
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "call-bv-cdp-1",
+            "browser_verify",
+            json!({
+                "url_or_path": target_url,
+                "expected_text": "CDP Hydrated OK",
+                "render_mode": "cdp",
+                "capture_screenshot": true,
+            }),
+        ),
+        say("Rendered DOM and screenshot verified."),
+    ]);
+
+    let turn = engine
+        .run_agent_turn(&provider, &[], "Verify SPA via headless CDP", MAX_ROUNDS)
+        .await
+        .expect("CDP turn completes");
+    assert_eq!(turn.text, "Rendered DOM and screenshot verified.");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    {
+        let asked = approver.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].tool_name, "browser_verify");
+        assert!(asked[0].description.contains("127.0.0.1"));
+        assert!(asked[0].description.contains("[render_mode=cdp]"));
+    }
+
+    let receipt = engine.finalize_run().await.expect("finalize CDP receipt");
+
+    let expected_dom_sha = hex::encode(Sha256::digest(dom.as_bytes()));
+    let expected_text_sha = hex::encode(Sha256::digest(text.as_bytes()));
+    let expected_png_sha = hex::encode(Sha256::digest(ORCH_SAMPLE_PNG));
+
+    // Verify hash-chained events carry effect_class == "network" and renderer == "cdp".
+    let events = store
+        .lock()
+        .unwrap()
+        .get_events(&receipt.run_id, 0)
+        .expect("events");
+    let proposed = events
+        .iter()
+        .find(|e| e.type_url == type_url::event::TOOL_PROPOSED)
+        .expect("ToolProposed event");
+    let proposed_msg: ToolProposed = serde_json::from_slice(&proposed.encrypted_payload).unwrap();
+    assert_eq!(proposed_msg.effect_class, "network");
+
+    let egress_event = events
+        .iter()
+        .find(|e| e.type_url == audit::EGRESS_CALL)
+        .expect("vitna.audit.v1.EgressCall event must exist");
+    let egress_val: serde_json::Value =
+        serde_json::from_slice(&egress_event.encrypted_payload).unwrap();
+    assert_eq!(egress_val["renderer"], "cdp");
+    assert_eq!(egress_val["dom_sha256"], expected_dom_sha);
+    assert_eq!(egress_val["text_sha256"], expected_text_sha);
+    assert_eq!(egress_val["screenshot_sha256"], expected_png_sha);
+    let event_text = String::from_utf8_lossy(&egress_event.encrypted_payload);
+    assert!(
+        !event_text.contains("must-not-leak"),
+        "query secret must be stripped from audit event: {event_text}"
+    );
+
+    // Verify signed receipt carries EgressCallRecord + broker_observed DOM and PNG evidence.
+    assert_eq!(receipt.egress_calls.len(), 1);
+    assert_eq!(receipt.egress_calls[0].target_domain, "127.0.0.1");
+    assert_eq!(receipt.egress_calls[0].method, "CDP_NAVIGATE");
+    assert_eq!(
+        receipt.egress_calls[0].redacted_url,
+        "http://127.0.0.1:4173/app"
+    );
+    assert_eq!(receipt.egress_calls[0].response_sha256, expected_dom_sha);
+    assert!(receipt.evidence_items.iter().any(|ev| {
+        ev.grade == "broker_observed"
+            && ev.description.contains("renderer=cdp")
+            && ev.description.contains("rendered DOM")
+            && ev.artifact_digest.as_deref() == Some(expected_dom_sha.as_str())
+    }));
+    assert!(receipt.evidence_items.iter().any(|ev| {
+        ev.grade == "broker_observed"
+            && ev.description.contains("renderer=cdp")
+            && ev.description.contains("screenshot PNG")
+            && ev.artifact_digest.as_deref() == Some(expected_png_sha.as_str())
+    }));
+
+    let report = ReceiptVerifier::verify_receipt(&receipt, Some(&public_key))
+        .expect("ReceiptVerifier must succeed");
+    assert!(report.is_valid, "errors: {:?}", report.errors);
+    assert!(report.signature_verified);
+
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn browser_verify_cdp_rejected_or_unallowlisted_makes_zero_cdp_connections() {
+    let (cdp_ws_url, hits, server) =
+        spawn_orch_mock_cdp("<html><body>nope</body></html>", "nope").await;
+
+    // Case 1: Operator rejects network approval -> zero CDP connections.
+    let reject_approver = RecordingApprover::new(ApprovalDecision::Rejected(
+        "operator declined CDP navigation".to_string(),
+    ));
+    let (engine, _store, root1, public_key1) = build_engine(
+        "browser_verify_cdp_rejected",
+        reject_approver,
+        vec!["127.0.0.1".to_string()],
+    );
+    let mut engine = engine.with_browser_cdp_url(Some(cdp_ws_url.clone()));
+    let provider1 = ScriptedProvider::new(vec![
+        call(
+            "call-bv-cdp-rej",
+            "browser_verify",
+            json!({
+                "url_or_path": "http://127.0.0.1:4173/app",
+                "render_mode": "cdp",
+            }),
+        ),
+        say("Declined by operator."),
+    ]);
+    engine
+        .run_agent_turn(&provider1, &[], "Verify rejected CDP", MAX_ROUNDS)
+        .await
+        .expect("turn finishes cleanly after rejection");
+    let receipt1 = engine.finalize_run().await.expect("receipt1");
+    assert!(receipt1.egress_calls.is_empty());
+    assert!(ReceiptVerifier::verify_receipt(&receipt1, Some(&public_key1))
+        .unwrap()
+        .is_valid);
+
+    // Case 2: Approved by operator, but empty egress allowlist -> zero CDP connections.
+    let approve_approver = RecordingApprover::new(ApprovalDecision::Approved);
+    let (engine2, _store2, root2, public_key2) = build_engine(
+        "browser_verify_cdp_denied",
+        approve_approver,
+        Vec::new(),
+    );
+    let mut engine2 = engine2.with_browser_cdp_url(Some(cdp_ws_url));
+    let provider2 = ScriptedProvider::new(vec![
+        call(
+            "call-bv-cdp-unallow",
+            "browser_verify",
+            json!({
+                "url_or_path": "http://127.0.0.1:4173/app",
+                "render_mode": "cdp",
+            }),
+        ),
+        say("Refused by egress policy."),
+    ]);
+    engine2
+        .run_agent_turn(&provider2, &[], "Verify unallowlisted CDP", MAX_ROUNDS)
+        .await
+        .expect("turn finishes cleanly after broker denial");
+    let receipt2 = engine2.finalize_run().await.expect("receipt2");
+    assert!(receipt2.egress_calls.is_empty());
+    assert!(ReceiptVerifier::verify_receipt(&receipt2, Some(&public_key2))
+        .unwrap()
+        .is_valid);
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "neither rejected nor unallowlisted CDP calls may connect to CDP"
+    );
+
+    server.abort();
+    let _ = fs::remove_dir_all(&root1);
+    let _ = fs::remove_dir_all(&root2);
+}

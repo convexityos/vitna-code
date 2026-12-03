@@ -2,6 +2,7 @@
 
 pub mod apply_patch;
 pub mod browser_verify;
+pub mod cdp;
 pub mod egress;
 pub mod git_status;
 pub mod http_fetch;
@@ -19,9 +20,10 @@ pub mod write_file;
 pub use apply_patch::ApplyPatchTool;
 use async_trait::async_trait;
 pub use browser_verify::BrowserVerifyTool;
+pub use cdp::{validate_cdp_ws_url, CdpLimits, ValidatedCdpEndpoint, CDP_WS_URL_ENV};
 pub use egress::{
     validate_allowlist_entry, BrokeredHttpResponse, EgressBroker, EgressPolicy,
-    NETWORK_DESTINATION_DENIED,
+    ValidatedEgressTarget, NETWORK_DESTINATION_DENIED,
 };
 pub use git_status::GitStatusTool;
 pub use http_fetch::HttpFetchTool;
@@ -45,6 +47,24 @@ pub struct ToolDefinition {
     pub parameters_schema: serde_json::Value,
     pub is_mutating: bool,
     pub requires_approval: bool,
+}
+
+/// Structured verification metadata emitted by `browser_verify`.
+///
+/// Explicitly identifies which renderer ran (`"local_file"`, `"http"`, or `"cdp"`)
+/// and only populates DOM, visible-text, and PNG screenshot digests when a real
+/// headless CDP session captured those artifacts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserVerificationMetadata {
+    pub renderer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +91,9 @@ pub struct ToolResult {
     /// Brokered `net:http_fetch` egress records observed during this tool call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_calls: Vec<EgressCallRecord>,
+    /// Structured verification metadata populated by `browser_verify`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_verification: Option<BrowserVerificationMetadata>,
 }
 
 pub struct ToolContext {
@@ -87,6 +110,10 @@ pub struct ToolContext {
     /// calls (`http_fetch` and remote `browser_verify`). Empty by default, which
     /// denies all remote targets fail-closed.
     pub egress_allowlist: Vec<String>,
+    /// Optional operator-configured loopback Chrome DevTools Protocol (CDP)
+    /// WebSocket endpoint (for example `ws://127.0.0.1:9222/devtools/page/...`)
+    /// used when `browser_verify` is called with `render_mode: "cdp"`.
+    pub browser_cdp_url: Option<String>,
     /// Requested isolation guarantee forwarded to `vitna-runner` for `run_command`.
     pub sandbox_guarantee: vitna_runner::SandboxGuarantee,
     /// Explicit OCI container image required when `sandbox_guarantee` is `Strong`.
@@ -102,6 +129,7 @@ impl ToolContext {
             allow_unsandboxed: false,
             allow_network: false,
             egress_allowlist: Vec::new(),
+            browser_cdp_url: None,
             sandbox_guarantee: vitna_runner::SandboxGuarantee::Guarded,
             sandbox_image: None,
         }

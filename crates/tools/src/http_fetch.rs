@@ -100,6 +100,7 @@ impl Tool for HttpFetchTool {
             sandbox_backend: None,
             sandbox_enforcement: None,
             egress_calls: vec![fetched.record],
+            browser_verification: None,
         })
     }
 }

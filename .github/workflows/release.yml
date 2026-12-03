@@ -149,7 +149,7 @@ jobs:
         env:
           TARGET_TRIPLE: ${{ matrix.target.triple }}
         run: |
-          cargo build --release --target "${TARGET_TRIPLE}" \
+          cargo build --locked --release --target "${TARGET_TRIPLE}" \
             -p vitna-cli -p vitna-daemon -p vitna-tui
 
       - name: Package Unix release archive

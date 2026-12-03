@@ -1686,6 +1686,7 @@ pub struct LiveRunOptions<'a> {
     pub mcp_http: Vec<String>,
     pub mcp_stdio: Vec<String>,
     pub allow_egress: Vec<String>,
+    pub browser_cdp_url: Option<String>,
     pub sandbox_guarantee: Option<String>,
     pub sandbox_image: Option<String>,
     pub mandate: Option<PathBuf>,
@@ -1716,6 +1717,7 @@ pub async fn run_live_turn(opts: LiveRunOptions<'_>) -> Result<(), String> {
     .with_checkpoint(opts.checkpoint)?
     .with_mcp_servers(opts.mcp_http, opts.mcp_stdio)?
     .with_egress_allowlist(opts.allow_egress)?
+    .with_browser_cdp_url(opts.browser_cdp_url)?
     .with_sandbox(opts.sandbox_guarantee, opts.sandbox_image)?
     .with_mandate(opts.mandate)?;
 
@@ -1893,6 +1895,7 @@ pub async fn run_live_turn(opts: LiveRunOptions<'_>) -> Result<(), String> {
     .continuing_at(next_seq)
     .with_extra_tools(extra_tools)
     .with_egress_allowlist(launch.egress_allowlist.clone())
+    .with_browser_cdp_url(launch.browser_cdp_url.clone())
     .with_policy_digest(policy_digest)
     .with_sandbox_image(launch.sandbox_image.clone())
     .with_read_only_mode(is_inspect);

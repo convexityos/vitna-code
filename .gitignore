@@ -1,7 +1,6 @@
 # Rust build output
 target/
 **/*.rs.bk
-Cargo.lock
 
 # SQLite database and WAL files
 *.db
