@@ -66,6 +66,10 @@ struct RunArgs {
     /// (for example `api.github.com`, `*.docs.rs`, or `127.0.0.1`). Repeatable.
     #[arg(long = "allow-egress", value_name = "HOST")]
     allow_egress: Vec<String>,
+    /// Optional loopback Chrome DevTools Protocol WebSocket URL (`ws://127.0.0.1:<port>/...`)
+    /// for opt-in headless `browser_verify` DOM rendering (`render_mode: "cdp"`).
+    #[arg(long = "browser-cdp-url", value_name = "WS_URL")]
+    browser_cdp_url: Option<String>,
     /// Sandbox guarantee for command execution (`read_only`, `guarded`, or `strong`).
     #[arg(long = "sandbox-guarantee")]
     sandbox_guarantee: Option<String>,
@@ -167,6 +171,10 @@ struct ServeArgs {
     /// (for example `api.github.com`, `*.docs.rs`, or `127.0.0.1`). Repeatable.
     #[arg(long = "allow-egress", value_name = "HOST")]
     allow_egress: Vec<String>,
+    /// Optional loopback Chrome DevTools Protocol WebSocket URL (`ws://127.0.0.1:<port>/...`)
+    /// for opt-in headless `browser_verify` DOM rendering (`render_mode: "cdp"`).
+    #[arg(long = "browser-cdp-url", value_name = "WS_URL")]
+    browser_cdp_url: Option<String>,
     /// Sandbox guarantee for command execution (`read_only`, `guarded`, or `strong`).
     #[arg(long = "sandbox-guarantee")]
     sandbox_guarantee: Option<String>,
@@ -679,6 +687,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mcp_http,
                 mcp_stdio,
                 allow_egress,
+                browser_cdp_url,
                 sandbox_guarantee,
                 sandbox_image,
                 mandate,
@@ -706,6 +715,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mcp_http,
                     mcp_stdio,
                     allow_egress,
+                    browser_cdp_url,
                     sandbox_guarantee,
                     sandbox_image,
                     mandate,
@@ -722,13 +732,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if !mcp_http.is_empty()
                 || !mcp_stdio.is_empty()
                 || !allow_egress.is_empty()
+                || browser_cdp_url.is_some()
                 || sandbox_guarantee.is_some()
                 || sandbox_image.is_some()
                 || mandate.is_some()
                 || policy.is_some()
             {
                 eprintln!(
-                    "vitna run: --mcp-http, --mcp-stdio, --allow-egress, --sandbox-guarantee, --sandbox-image, --mandate, and --policy require a model route (--runtime-url/--lane or --provider/--model)."
+                    "vitna run: --mcp-http, --mcp-stdio, --allow-egress, --browser-cdp-url, --sandbox-guarantee, --sandbox-image, --mandate, and --policy require a model route (--runtime-url/--lane or --provider/--model)."
                 );
                 std::process::exit(1);
             } else {
@@ -807,6 +818,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mcp_http,
                 mcp_stdio,
                 allow_egress,
+                browser_cdp_url,
                 sandbox_guarantee,
                 sandbox_image,
                 mandate,
@@ -824,6 +836,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mcp_http,
                 mcp_stdio,
                 allow_egress,
+                browser_cdp_url,
                 sandbox_guarantee,
                 sandbox_image,
                 mandate,
@@ -1144,6 +1157,7 @@ async fn serve(
     mcp_http: Vec<String>,
     mcp_stdio: Vec<String>,
     allow_egress: Vec<String>,
+    browser_cdp_url: Option<String>,
     sandbox_guarantee: Option<String>,
     sandbox_image: Option<String>,
     mandate: Option<PathBuf>,
@@ -1156,6 +1170,7 @@ async fn serve(
         .with_checkpoint(checkpoint)?
         .with_mcp_servers(mcp_http, mcp_stdio)?
         .with_egress_allowlist(allow_egress)?
+        .with_browser_cdp_url(browser_cdp_url)?
         .with_sandbox(sandbox_guarantee, sandbox_image)?
         .with_mandate(mandate)?
         .with_policy(policy)?;

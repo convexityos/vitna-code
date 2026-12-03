@@ -61,6 +61,14 @@ pub struct BrokeredHttpResponse {
     pub record: EgressCallRecord,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedEgressTarget {
+    pub url: Url,
+    pub host: String,
+    pub redacted_url: String,
+    pub resolved_addr: SocketAddr,
+}
+
 /// Normalizes a hostname or bracketed IPv6 literal for case-insensitive comparison.
 fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('.');
@@ -264,6 +272,38 @@ fn validate_resolved_ip(
 pub struct EgressBroker;
 
 impl EgressBroker {
+    /// Validates `raw_url` against `policy.allowlist` (HTTP/HTTPS scheme, no
+    /// userinfo, host allowlist match) and resolves DNS up front, rejecting
+    /// link-local, cloud metadata, and unallowlisted loopback/private IP
+    /// addresses without opening a connection to the target.
+    pub async fn validate_target(
+        policy: &EgressPolicy,
+        raw_url: &str,
+    ) -> Result<ValidatedEgressTarget, String> {
+        if policy.allowlist.is_empty() {
+            return Err(format!(
+                "{NETWORK_DESTINATION_DENIED}: egress allowlist is empty; no remote HTTP destination is permitted for '{raw_url}'"
+            ));
+        }
+        let url = parse_and_check_url(raw_url, &policy.allowlist)?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| format!("{NETWORK_DESTINATION_DENIED}: URL has no host"))?
+            .to_string();
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| format!("{NETWORK_DESTINATION_DENIED}: URL has unknown port"))?;
+        let resolved_addr = resolve_and_validate(&host, port, &policy.allowlist).await?;
+        let unbracketed_host = normalize_host(&host);
+        let redacted_url = redact_url(&url);
+        Ok(ValidatedEgressTarget {
+            url,
+            host: unbracketed_host,
+            redacted_url,
+            resolved_addr,
+        })
+    }
+
     /// Executes an allowlisted, DNS-pinned, redirect-validated, byte-capped
     /// `GET` or `HEAD` HTTP request and returns both the response bytes and
     /// the cryptographic [`EgressCallRecord`].

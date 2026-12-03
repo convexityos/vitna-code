@@ -74,6 +74,9 @@ pub struct DaemonServer {
     /// Operator-configured destination hosts permitted for brokered
     /// `net:http_fetch` tool calls (`http_fetch` and remote `browser_verify`).
     pub egress_allowlist: Vec<String>,
+    /// Optional operator-configured loopback CDP WebSocket URL for opt-in
+    /// headless `browser_verify` (`render_mode: "cdp"`).
+    pub browser_cdp_url: Option<String>,
     /// Optional policy or local `vitna-anchor` checkpoint SHA-256 digest stamped
     /// into signed receipts produced by turns on this daemon.
     pub policy_digest: Option<String>,
@@ -173,6 +176,7 @@ impl DaemonServer {
             pending_changesets: Arc::new(Mutex::new(HashMap::new())),
             mcp_tools: Arc::new(Mutex::new(Vec::new())),
             egress_allowlist: Vec::new(),
+            browser_cdp_url: None,
             policy_digest: None,
             sandbox_guarantee: "guarded".to_string(),
             sandbox_image: None,
@@ -182,6 +186,11 @@ impl DaemonServer {
 
     pub fn with_egress_allowlist(mut self, allowlist: Vec<String>) -> Self {
         self.egress_allowlist = allowlist;
+        self
+    }
+
+    pub fn with_browser_cdp_url(mut self, url: Option<String>) -> Self {
+        self.browser_cdp_url = url;
         self
     }
 

@@ -95,6 +95,9 @@ pub struct OrchestrationEngine {
     /// Operator-configured destination hosts permitted for brokered
     /// `net:http_fetch` tool calls (`http_fetch` and remote `browser_verify`).
     pub egress_allowlist: Vec<String>,
+    /// Optional operator-configured loopback CDP WebSocket endpoint
+    /// (`ws://127.0.0.1:<port>/...`) for opt-in `browser_verify` CDP rendering.
+    pub browser_cdp_url: Option<String>,
     /// Optional policy or local checkpoint SHA-256 digest stamped into
     /// `ModelSelectionRecord.policy_digest` on the signed receipt.
     pub policy_digest: Option<String>,
@@ -157,10 +160,18 @@ fn describe_arguments(args: &serde_json::Value) -> String {
     const LIMIT: usize = 120;
     // The argument that says what the action touches, in the order a reader
     // cares about. Falls back to the whole object when a tool uses none of them.
-    let summary = ["command", "path", "url", "url_or_path", "query"]
+    let mut summary = ["command", "path", "url", "url_or_path", "query"]
         .iter()
         .find_map(|key| args.get(key).and_then(|v| v.as_str()).map(str::to_string))
         .unwrap_or_else(|| args.to_string());
+
+    if args
+        .get("render_mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("cdp"))
+    {
+        summary.push_str(" [render_mode=cdp]");
+    }
 
     if summary.chars().count() > LIMIT {
         let kept: String = summary.chars().take(LIMIT).collect();
@@ -209,6 +220,7 @@ impl OrchestrationEngine {
             skill_instructions: None,
             loaded_skills: Vec::new(),
             egress_allowlist: Vec::new(),
+            browser_cdp_url: None,
             policy_digest: None,
             sandbox_image: None,
             mandate_provenance_fn: None,
@@ -256,6 +268,13 @@ impl OrchestrationEngine {
     /// `net:http_fetch` tool calls (`http_fetch` and remote `browser_verify`).
     pub fn with_egress_allowlist(mut self, allowlist: Vec<String>) -> Self {
         self.egress_allowlist = allowlist;
+        self
+    }
+
+    /// Configures an operator-approved loopback CDP WebSocket endpoint for
+    /// opt-in `browser_verify` headless DOM rendering (`render_mode: "cdp"`).
+    pub fn with_browser_cdp_url(mut self, url: Option<String>) -> Self {
+        self.browser_cdp_url = url;
         self
     }
 
@@ -663,6 +682,7 @@ impl OrchestrationEngine {
         );
         ctx.allow_unsandboxed = unsandboxed_approved;
         ctx.egress_allowlist = self.egress_allowlist.clone();
+        ctx.browser_cdp_url = self.browser_cdp_url.clone();
         ctx.sandbox_guarantee = requested_guarantee;
         ctx.sandbox_image = self.sandbox_image.clone();
 
@@ -777,34 +797,79 @@ impl OrchestrationEngine {
             });
         }
 
-        // Step 5b: Record every brokered `net:http_fetch` egress call in the
-        // append-only hash-chained event store, receipt, and evidence list.
+        // Step 5b: Record every brokered `net:http_fetch` / headless CDP egress
+        // call in the append-only hash-chained event store, receipt, and evidence list.
+        let bv_meta = result.browser_verification.as_ref();
         for egress in &result.egress_calls {
-            self.record_event(
-                crate::audit::EGRESS_CALL,
-                &serde_json::json!({
-                    "tool_call_id": tool_call_id,
-                    "tool_name": tool_name,
-                    "target_domain": egress.target_domain,
-                    "method": egress.method,
-                    "redacted_url": egress.redacted_url,
-                    "request_sha256": egress.request_sha256,
-                    "status_code": egress.status_code,
-                    "response_sha256": egress.response_sha256,
-                    "bytes_sent": egress.bytes_sent,
-                    "bytes_received": egress.bytes_received,
-                    "latency_ms": egress.latency_ms,
-                }),
-            )?;
-            self.evidence_items.push(EvidenceItemRecord {
-                evidence_id: format!("ev-egress-{}", self.evidence_items.len() + 1),
-                grade: "broker_observed".to_string(),
-                description: format!(
-                    "Brokered HTTP {} {} -> {} ({} bytes)",
-                    egress.method, egress.redacted_url, egress.status_code, egress.bytes_received
-                ),
-                artifact_digest: Some(egress.response_sha256.clone()),
+            let renderer = bv_meta
+                .map(|m| m.renderer.as_str())
+                .unwrap_or(if egress.method == "CDP_NAVIGATE" {
+                    "cdp"
+                } else {
+                    "http"
+                });
+            let mut event_payload = serde_json::json!({
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "renderer": renderer,
+                "target_domain": egress.target_domain,
+                "method": egress.method,
+                "redacted_url": egress.redacted_url,
+                "request_sha256": egress.request_sha256,
+                "status_code": egress.status_code,
+                "response_sha256": egress.response_sha256,
+                "bytes_sent": egress.bytes_sent,
+                "bytes_received": egress.bytes_received,
+                "latency_ms": egress.latency_ms,
             });
+            if let Some(meta) = bv_meta {
+                if let Some(obj) = event_payload.as_object_mut() {
+                    if let Some(ref dom) = meta.dom_sha256 {
+                        obj.insert("dom_sha256".to_string(), serde_json::json!(dom));
+                    }
+                    if let Some(ref text) = meta.text_sha256 {
+                        obj.insert("text_sha256".to_string(), serde_json::json!(text));
+                    }
+                    if let Some(ref shot) = meta.screenshot_sha256 {
+                        obj.insert("screenshot_sha256".to_string(), serde_json::json!(shot));
+                    }
+                }
+            }
+            self.record_event(crate::audit::EGRESS_CALL, &event_payload)?;
+
+            if renderer == "cdp" {
+                self.evidence_items.push(EvidenceItemRecord {
+                    evidence_id: format!("ev-egress-{}", self.evidence_items.len() + 1),
+                    grade: "broker_observed".to_string(),
+                    description: format!(
+                        "Headless CDP rendered DOM {} -> {} ({} bytes, renderer=cdp)",
+                        egress.redacted_url, egress.status_code, egress.bytes_received
+                    ),
+                    artifact_digest: Some(egress.response_sha256.clone()),
+                });
+                if let Some(shot_sha) = bv_meta.and_then(|m| m.screenshot_sha256.as_ref()) {
+                    let shot_bytes = bv_meta.and_then(|m| m.screenshot_bytes).unwrap_or(0);
+                    self.evidence_items.push(EvidenceItemRecord {
+                        evidence_id: format!("ev-egress-{}", self.evidence_items.len() + 1),
+                        grade: "broker_observed".to_string(),
+                        description: format!(
+                            "Headless CDP screenshot PNG {} ({} bytes, renderer=cdp)",
+                            egress.redacted_url, shot_bytes
+                        ),
+                        artifact_digest: Some(shot_sha.clone()),
+                    });
+                }
+            } else {
+                self.evidence_items.push(EvidenceItemRecord {
+                    evidence_id: format!("ev-egress-{}", self.evidence_items.len() + 1),
+                    grade: "broker_observed".to_string(),
+                    description: format!(
+                        "Brokered HTTP {} {} -> {} ({} bytes)",
+                        egress.method, egress.redacted_url, egress.status_code, egress.bytes_received
+                    ),
+                    artifact_digest: Some(egress.response_sha256.clone()),
+                });
+            }
             self.egress_calls.push(egress.clone());
         }
 

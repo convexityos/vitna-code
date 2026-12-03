@@ -75,6 +75,10 @@ struct Args {
     #[arg(long = "allow-egress")]
     allow_egress: Vec<String>,
 
+    /// Optional loopback Chrome DevTools Protocol WebSocket URL (`ws://127.0.0.1:<port>/...`) for opt-in `browser_verify` CDP rendering.
+    #[arg(long = "browser-cdp-url")]
+    browser_cdp_url: Option<String>,
+
     /// Sandbox guarantee for command execution (`read_only`, `guarded`, or `strong`).
     #[arg(long = "sandbox-guarantee")]
     sandbox_guarantee: Option<String>,
@@ -112,6 +116,7 @@ async fn run() -> Result<(), String> {
         .with_checkpoint(args.checkpoint)?
         .with_mcp_servers(args.mcp_http, args.mcp_stdio)?
         .with_egress_allowlist(args.allow_egress)?
+        .with_browser_cdp_url(args.browser_cdp_url)?
         .with_sandbox(args.sandbox_guarantee, args.sandbox_image)?
         .with_mandate(args.mandate)?
         .with_policy(args.policy)?;

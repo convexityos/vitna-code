@@ -56,6 +56,9 @@ pub struct Launch {
     pub mcp_servers: Vec<McpServerSpec>,
     /// Operator-configured destination hosts permitted for brokered `net:http_fetch`.
     pub egress_allowlist: Vec<String>,
+    /// Optional operator-configured loopback CDP WebSocket URL for opt-in
+    /// headless `browser_verify` DOM rendering (`render_mode: "cdp"`).
+    pub browser_cdp_url: Option<String>,
     /// Requested sandbox guarantee for `run_command` (`read_only`, `guarded`, or `strong`).
     pub sandbox_guarantee: String,
     /// Explicit OCI container image required when `sandbox_guarantee == "strong"`.
@@ -97,6 +100,7 @@ impl Launch {
             anchor: None,
             mcp_servers: Vec::new(),
             egress_allowlist: Vec::new(),
+            browser_cdp_url: None,
             sandbox_guarantee: "guarded".to_string(),
             sandbox_image: None,
             mandate_file: None,
@@ -263,6 +267,19 @@ impl Launch {
                 self.egress_allowlist.push(normalized);
             }
         }
+        Ok(self)
+    }
+
+    /// Configures an operator-approved loopback CDP WebSocket URL
+    /// (`--browser-cdp-url ws://127.0.0.1:<port>/...`) for opt-in headless
+    /// `browser_verify` (`render_mode: "cdp"`). Refuses non-loopback or
+    /// non-`ws://` endpoints eagerly at startup.
+    pub fn with_browser_cdp_url(mut self, url: Option<String>) -> Result<Launch, String> {
+        let Some(raw) = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            return Ok(self);
+        };
+        vitna_tools::validate_cdp_ws_url(&raw)?;
+        self.browser_cdp_url = Some(raw);
         Ok(self)
     }
 
@@ -524,6 +541,16 @@ pub async fn run<F: FnOnce()>(launch: &Launch, on_ready: F) -> Result<(), String
             "brokered net:http_fetch egress allowlist enabled"
         );
         server = server.with_egress_allowlist(launch.egress_allowlist.clone());
+    }
+
+    if let Some(ref cdp_url) = launch.browser_cdp_url {
+        if let Ok(validated) = vitna_tools::validate_cdp_ws_url(cdp_url) {
+            tracing::info!(
+                cdp_endpoint = %validated.redacted_url,
+                "opt-in loopback headless CDP browser endpoint configured"
+            );
+        }
+        server = server.with_browser_cdp_url(Some(cdp_url.clone()));
     }
 
     let server = Arc::new(server);
@@ -832,5 +859,24 @@ mod tests {
             .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_cdp_url_validates_loopback_and_rejects_remote_endpoints() {
+        let base = || Launch::resolve(Some("ep".into()), Some(PathBuf::from("db"))).unwrap();
+        let ok = base()
+            .with_browser_cdp_url(Some("ws://127.0.0.1:9222/devtools/page/1".into()))
+            .expect("loopback ws:// CDP URL accepted");
+        assert_eq!(
+            ok.browser_cdp_url.as_deref(),
+            Some("ws://127.0.0.1:9222/devtools/page/1")
+        );
+
+        assert!(base()
+            .with_browser_cdp_url(Some("ws://example.com:9222/devtools/page/1".into()))
+            .is_err());
+        assert!(base()
+            .with_browser_cdp_url(Some("http://127.0.0.1:9222/json".into()))
+            .is_err());
     }
 }
