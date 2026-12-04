@@ -146,6 +146,7 @@ jobs:
           key: release-${{ matrix.target.triple }}
 
       - name: Build release binaries
+        shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target.triple }}
         run: |
