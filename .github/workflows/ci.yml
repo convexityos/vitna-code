@@ -21,8 +21,13 @@ jobs:
   check-rules:
     name: Repository Hygiene (em-dashes, runner labels)
     runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.changes.outputs.desktop }}
+      rust: ${{ steps.changes.outputs.rust }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Scan for em-dashes
         run: |
           echo "Scanning for forbidden em-dash characters..."
@@ -33,14 +38,74 @@ jobs:
           echo "Em-dash check passed."
       # A runner label that matches no runner does not fail. It queues, and
       # GitHub cancels it 24 hours later, so the run concludes "cancelled"
-      # with every step green. This job gates matrix-build, so a bad label
+      # with every step green. This job gates build jobs, so a bad label
       # is caught before any leg can hang on it.
       - name: Validate runner labels
         run: node scripts/check-runner-labels.mjs
+      - name: Detect changed scopes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          desktop=false
+          rust=false
+          files=""
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ] && git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null && git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null && files="$(git diff --name-only "$PR_BASE...$PR_HEAD")"; then
+              :
+            else
+              desktop=true
+              rust=true
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null && files="$(git diff --name-only "$PUSH_BEFORE" "$PUSH_SHA")"; then
+              :
+            else
+              desktop=true
+              rust=true
+            fi
+          else
+            desktop=true
+            rust=true
+          fi
+
+          if [ "$desktop" = "false" ] || [ "$rust" = "false" ]; then
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              case "$file" in
+                .github/workflows/ci.yml|catalog/*)
+                  desktop=true
+                  rust=true
+                  ;;
+                apps/vitna-desktop/src/client/client.ts)
+                  # crates/orchestration/tests/event_sequence_contract.rs inspects client.ts.
+                  desktop=true
+                  rust=true
+                  ;;
+                apps/vitna-desktop/*)
+                  desktop=true
+                  ;;
+                Cargo.toml|Cargo.lock|crates/*|apps/vitna-cli/*|apps/vitna-tui/*|fixtures/*|protocol/*|releases/*|schemas/*|evals/*|scripts/*)
+                  rust=true
+                  ;;
+              esac
+            done <<< "$files"
+          fi
+
+          echo "Changed scopes: desktop=$desktop rust=$rust"
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
   desktop:
     name: Desktop frontend (typecheck, test, build)
     needs: check-rules
+    if: needs.check-rules.outputs.desktop == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -55,24 +120,71 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      # Also runs scripts/check-bundle.mjs: no third-party host, no sample
-      # session and a Content-Security-Policy in the production bundle.
-      - run: npm run build
+      # Run vite build and scripts/check-bundle.mjs directly so tsc --noEmit
+      # is not executed a second time after npm run typecheck above.
+      - run: npx vite build && node scripts/check-bundle.mjs
+
+  build-linux:
+    name: Build & Test (linux - x86_64)
+    needs: check-rules
+    if: needs.check-rules.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+          components: clippy, rustfmt
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-gnu
+
+      - name: Install Linux sandbox backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 denies unprivileged user namespaces by default, which
+          # is exactly what bwrap needs. Without this it installs cleanly and
+          # then fails at "setting up uid map".
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --unshare-pid --unshare-net --die-with-parent -- /bin/true
+          echo "bwrap is usable on this runner"
+
+      - name: Pull OCI image for live strong sandbox enforcement test
+        env:
+          STRONG_IMAGE: alpine:3.20
+        run: |
+          docker info >/dev/null
+          docker pull "${STRONG_IMAGE}"
+
+      - name: Cargo Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo Test
+        env:
+          # Where a platform is supposed to have a sandbox, a test that cannot
+          # find one fails instead of skipping. A suite that quietly skips its
+          # own subject is how "Sandbox Enforcement: Verified" survived with
+          # nothing calling the sandbox at all.
+          VITNA_REQUIRE_SANDBOX_BACKEND: bubblewrap
+          VITNA_REQUIRE_STRONG_SANDBOX_IMAGE: alpine:3.20
+        run: cargo test --workspace --no-fail-fast
 
   matrix-build:
+    # Pull requests run Linux x86_64 above; pushes to main validate all
+    # remaining Tier 1 OS and architecture targets.
     name: Build & Test (${{ matrix.target.os }} - ${{ matrix.target.arch }})
     needs: check-rules
+    if: github.event_name == 'push' && needs.check-rules.outputs.rust == 'true'
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
       matrix:
         target:
-          - os: linux
-            arch: x86_64
-            runner: ubuntu-latest
-            triple: x86_64-unknown-linux-gnu
-            sandbox_backend: bubblewrap
-            strong_sandbox_image: alpine:3.20
           - os: linux
             arch: aarch64
             runner: ubuntu-24.04-arm
@@ -104,7 +216,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target.triple }}
-          components: clippy, rustfmt
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -122,20 +233,6 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --ro-bind / / --unshare-pid --unshare-net --die-with-parent -- /bin/true
           echo "bwrap is usable on this runner"
-
-      - name: Pull OCI image for live strong sandbox enforcement test
-        if: matrix.target.strong_sandbox_image != ''
-        env:
-          STRONG_IMAGE: ${{ matrix.target.strong_sandbox_image }}
-        run: |
-          docker info >/dev/null
-          docker pull "${STRONG_IMAGE}"
-
-      - name: Cargo Check
-        run: cargo check --workspace --all-targets
-
-      - name: Cargo Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Cargo Test
         env:
