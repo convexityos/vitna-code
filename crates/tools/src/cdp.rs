@@ -19,12 +19,18 @@ use reqwest::Url;
 use ring::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// Environment variable naming an operator-configured loopback CDP WebSocket URL.
 pub const CDP_WS_URL_ENV: &str = "VITNA_BROWSER_CDP_URL";
+
+/// Environment variable naming an operator-configured absolute path to the
+/// lightweight `vitna-browser` executable for ephemeral loopback CDP sessions.
+pub const VITNA_BROWSER_BIN_ENV: &str = "VITNA_BROWSER_BIN";
 
 /// Default timeout in milliseconds for an end-to-end CDP render session.
 pub const DEFAULT_CDP_TIMEOUT_MS: u64 = 15_000;
@@ -714,6 +720,117 @@ fn extract_runtime_string(result: &Value, label: &str) -> Result<String, String>
         })
 }
 
+/// Validates an operator-configured path to the `vitna-browser` executable.
+/// Requires an explicit absolute path to an existing regular file with no
+/// control characters so `browser_verify` never resolves arbitrary PATH entries.
+pub fn validate_vitna_browser_bin(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "{NETWORK_DESTINATION_DENIED}: {VITNA_BROWSER_BIN_ENV} must be a non-empty path without control characters"
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(format!(
+            "{NETWORK_DESTINATION_DENIED}: {VITNA_BROWSER_BIN_ENV} must be an absolute path to the vitna-browser binary"
+        ));
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| {
+        format!(
+            "{NETWORK_DESTINATION_DENIED}: {VITNA_BROWSER_BIN_ENV} '{}' is not accessible: {e}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{NETWORK_DESTINATION_DENIED}: {VITNA_BROWSER_BIN_ENV} '{}' must be a regular executable file",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Ephemeral loopback-only `vitna-browser serve --cdp` child process scoped to a
+/// single `browser_verify` call, with `kill_on_drop(true)` and explicit shutdown.
+pub struct EphemeralVitnaBrowser {
+    child: tokio::process::Child,
+    endpoint: ValidatedCdpEndpoint,
+}
+
+impl EphemeralVitnaBrowser {
+    pub async fn spawn(
+        bin_path: &Path,
+        allow_loopback_target: bool,
+        timeout_ms: u64,
+    ) -> Result<Self, String> {
+        // Reserve a free ephemeral loopback port on 127.0.0.1.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Failed allocating loopback port for vitna-browser: {e}"))?;
+        let port = probe
+            .local_addr()
+            .map_err(|e| format!("Failed reading allocated loopback port: {e}"))?
+            .port();
+        drop(probe);
+
+        let bind_arg = format!("127.0.0.1:{port}");
+        let mut cmd = tokio::process::Command::new(bin_path);
+        cmd.arg("serve")
+            .arg("--bind")
+            .arg(&bind_arg)
+            .arg("--cdp")
+            .arg("--max-concurrent")
+            .arg("1");
+        if allow_loopback_target {
+            cmd.arg("--allow-loopback");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed spawning vitna-browser '{}' for headless CDP verification: {e}",
+                bin_path.display()
+            )
+        })?;
+
+        let endpoint = validate_cdp_ws_url(&format!("ws://127.0.0.1:{port}/devtools/page/1"))?;
+        let startup_deadline = Instant::now() + Duration::from_millis(timeout_ms.min(5_000));
+
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!(
+                    "vitna-browser exited before opening loopback CDP endpoint '{}' (status: {status})",
+                    endpoint.redacted_url
+                ));
+            }
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return Ok(Self { child, endpoint });
+            }
+            if Instant::now() >= startup_deadline {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(format!(
+                    "Timed out waiting for vitna-browser loopback CDP endpoint '{}'",
+                    endpoint.redacted_url
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn endpoint(&self) -> &ValidatedCdpEndpoint {
+        &self.endpoint
+    }
+
+    pub async fn shutdown(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
 /// Connects to a validated loopback CDP WebSocket endpoint, navigates to
 /// `target_url`, captures the rendered DOM outerHTML, rendered visible
 /// innerText, and optional PNG screenshot, enforcing `timeout_ms` and `limits`.
@@ -917,5 +1034,20 @@ mod tests {
                 "expected NetworkDestinationDenied for '{bad}', got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn vitna_browser_bin_validation_enforces_absolute_regular_file() {
+        assert!(validate_vitna_browser_bin("").is_err());
+        assert!(validate_vitna_browser_bin("vitna-browser").is_err());
+        assert!(validate_vitna_browser_bin("./vitna-browser").is_err());
+        assert!(validate_vitna_browser_bin("/nonexistent/vitna-browser-missing").is_err());
+        let dir = std::env::temp_dir();
+        assert!(validate_vitna_browser_bin(&dir.to_string_lossy()).is_err());
+        let file = dir.join(format!("vitna-browser-bin-check-{}.tmp", std::process::id()));
+        std::fs::write(&file, b"stub").unwrap();
+        let ok = validate_vitna_browser_bin(&file.to_string_lossy());
+        let _ = std::fs::remove_file(&file);
+        assert!(ok.is_ok());
     }
 }

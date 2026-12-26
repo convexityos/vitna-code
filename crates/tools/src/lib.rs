@@ -20,7 +20,10 @@ pub mod write_file;
 pub use apply_patch::ApplyPatchTool;
 use async_trait::async_trait;
 pub use browser_verify::BrowserVerifyTool;
-pub use cdp::{validate_cdp_ws_url, CdpLimits, ValidatedCdpEndpoint, CDP_WS_URL_ENV};
+pub use cdp::{
+    validate_cdp_ws_url, validate_vitna_browser_bin, CdpLimits, EphemeralVitnaBrowser,
+    ValidatedCdpEndpoint, CDP_WS_URL_ENV, VITNA_BROWSER_BIN_ENV,
+};
 pub use egress::{
     validate_allowlist_entry, BrokeredHttpResponse, EgressBroker, EgressPolicy,
     ValidatedEgressTarget, NETWORK_DESTINATION_DENIED,

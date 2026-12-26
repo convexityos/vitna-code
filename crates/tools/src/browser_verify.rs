@@ -22,8 +22,8 @@
 //!   unrendered HTTP or synthetic content.
 
 use crate::cdp::{
-    self, validate_cdp_ws_url, CdpLimits, CDP_WS_URL_ENV, DEFAULT_CDP_TIMEOUT_MS,
-    MAX_CDP_TIMEOUT_MS,
+    self, validate_cdp_ws_url, validate_vitna_browser_bin, CdpLimits, EphemeralVitnaBrowser,
+    CDP_WS_URL_ENV, DEFAULT_CDP_TIMEOUT_MS, MAX_CDP_TIMEOUT_MS, VITNA_BROWSER_BIN_ENV,
 };
 use crate::egress::{EgressBroker, EgressPolicy, NETWORK_DESTINATION_DENIED};
 use crate::workspace_fs::{read_up_to, sha256_hex, Resolved, Workspace, MAX_FILE_BYTES};
@@ -84,7 +84,7 @@ fn parse_timeout_ms(args: &serde_json::Value) -> Result<u64, String> {
 fn resolve_cdp_ws_url(
     args: &serde_json::Value,
     ctx: &ToolContext,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let arg_url = match args.get("cdp_ws_url") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => {
@@ -108,24 +108,26 @@ fn resolve_cdp_ws_url(
                     "{NETWORK_DESTINATION_DENIED}: requested cdp_ws_url does not match operator-configured browser_cdp_url"
                 ));
             }
-            Ok(requested.to_string())
+            Ok(Some(requested.to_string()))
         }
-        (Some(requested), None) => Ok(requested.to_string()),
-        (None, Some(configured)) => Ok(configured.trim().to_string()),
-        (None, None) => std::env::var(CDP_WS_URL_ENV)
+        (Some(requested), None) => Ok(Some(requested.to_string())),
+        (None, Some(configured)) => Ok(Some(configured.trim().to_string())),
+        (None, None) => Ok(std::env::var(CDP_WS_URL_ENV)
             .ok()
             .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "Headless CDP verification requested (render_mode='cdp'), but no loopback \
-                     CDP WebSocket endpoint is configured. Start a local headless Chromium/Edge/Chrome \
-                     instance with --remote-debugging-port and supply a loopback ws://127.0.0.1:<port>/... \
-                     endpoint via 'cdp_ws_url', --browser-cdp-url, or {CDP_WS_URL_ENV}. Refusing \
-                     fail-closed without falling back to unrendered HTTP or synthetic output."
-                )
-            }),
+            .filter(|v| !v.is_empty())),
     }
+}
+
+fn missing_cdp_error() -> String {
+    format!(
+        "Headless CDP verification requested (render_mode='cdp'), but no loopback \
+         CDP WebSocket endpoint or {VITNA_BROWSER_BIN_ENV} binary is configured. Start a local \
+         vitna-browser or headless Chromium/Edge/Chrome instance and supply a loopback \
+         ws://127.0.0.1:<port>/... endpoint via 'cdp_ws_url', --browser-cdp-url, or \
+         {CDP_WS_URL_ENV}, or set {VITNA_BROWSER_BIN_ENV} to an absolute vitna-browser binary path. \
+         Refusing fail-closed without falling back to unrendered HTTP or synthetic output."
+    )
 }
 
 /// The scheme of a remote target, when `target` names one.
@@ -223,21 +225,46 @@ impl Tool for BrowserVerifyTool {
                 // validation BEFORE touching any CDP endpoint.
                 let validated = EgressBroker::validate_target(&policy, target).await?;
 
-                // Step 2: Resolve and validate strictly loopback CDP endpoint.
-                let raw_cdp_ws = resolve_cdp_ws_url(&args, ctx)?;
-                let cdp_endpoint = validate_cdp_ws_url(&raw_cdp_ws)?;
+                // Step 2: Resolve strictly loopback CDP endpoint, or launch an
+                // ephemeral loopback vitna-browser when VITNA_BROWSER_BIN is set.
                 let capture_screenshot = parse_capture_screenshot(&args)?;
                 let timeout_ms = parse_timeout_ms(&args)?;
+                let (cdp_endpoint, ephemeral_browser) =
+                    if let Some(raw_cdp_ws) = resolve_cdp_ws_url(&args, ctx)? {
+                        (validate_cdp_ws_url(&raw_cdp_ws)?, None)
+                    } else if let Some(raw_bin) = std::env::var(VITNA_BROWSER_BIN_ENV)
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                    {
+                        let bin_path = validate_vitna_browser_bin(&raw_bin)?;
+                        let allow_loopback = matches!(
+                            validated.host.as_str(),
+                            "127.0.0.1" | "localhost" | "::1"
+                        );
+                        let launched =
+                            EphemeralVitnaBrowser::spawn(&bin_path, allow_loopback, timeout_ms)
+                                .await?;
+                        let ep = launched.endpoint().clone();
+                        (ep, Some(launched))
+                    } else {
+                        return Err(missing_cdp_error());
+                    };
 
-                // Step 3: Drive real Chrome DevTools Protocol over loopback WebSocket.
-                let rendered = cdp::render_page(
+                // Step 3: Drive real Chrome DevTools Protocol over loopback WebSocket,
+                // guaranteeing ephemeral child teardown regardless of render outcome.
+                let render_result = cdp::render_page(
                     &cdp_endpoint,
                     validated.url.as_str(),
                     capture_screenshot,
                     timeout_ms,
                     CdpLimits::default(),
                 )
-                .await?;
+                .await;
+                if let Some(launched) = ephemeral_browser {
+                    launched.shutdown().await;
+                }
+                let rendered = render_result?;
 
                 // Step 4: Compute real cryptographic SHA-256 digests over captured artifacts.
                 let dom_sha256 = sha256_hex(rendered.dom_html.as_bytes());
